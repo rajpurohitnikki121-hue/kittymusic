@@ -1312,7 +1312,59 @@ class YouTube:
             logger.error(f"Playlist extraction error: {e}")
             raise
 
+    async def _live_extract(self, video_id: str, use_cookies: bool, clients: list):
+        """One try to get a direct stream URL of a live video."""
+        cookie = self.get_cookies() if use_cookies else None
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "format": "bestaudio/best",
+            "noplaylist": True,
+            "socket_timeout": 20,
+            "extractor_retries": 3,
+            "extractor_args": {
+                "youtube": {"player_client": clients},
+                "youtubepot-bgutilscript": {"server_home": "/root/bgutil-ytdlp-pot-provider/server"},
+            },
+        }
+        if cookie:
+            ydl_opts["cookiefile"] = cookie
+
+        def _extract_url():
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                try:
+                    info = ydl.extract_info(self.base + video_id, download=False)
+                    if not info:
+                        return None
+                    direct = info.get("url")
+                    if direct:
+                        return direct
+                    for fmt in info.get("formats", []):
+                        if fmt.get("acodec") != "none" and fmt.get("url"):
+                            return fmt["url"]
+                    return info.get("manifest_url")
+                except Exception as ex:
+                    logger.warning(
+                        f"Live extraction try failed (cookies={use_cookies}, clients={clients}): {ex}")
+                    return None
+
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(_extract_url), timeout=30)
+        except asyncio.TimeoutError:
+            logger.warning(f"Live extraction timed out (cookies={use_cookies}, clients={clients})")
+            return None
+
     async def download(self, video_id: str, is_live: bool = False, video: bool = False) -> Optional[str]:
+        """Download with ONE automatic retry if every method failed
+        (APIs and YouTube fail randomly, a second try often works)."""
+        result = await self._download_once(video_id, is_live, video)
+        if result or is_live:
+            return result
+        await asyncio.sleep(3)
+        logger.info(f"🔁 Retrying download once for {video_id}")
+        return await self._download_once(video_id, False, video)
+
+    async def _download_once(self, video_id: str, is_live: bool = False, video: bool = False) -> Optional[str]:
         """
         Download audio/video from YouTube.
 
@@ -1326,55 +1378,22 @@ class YouTube:
         Returns:
             Path to downloaded file or None if failed
         """
-        # For live streams, only cookies method works
+        # Live streams: try several yt-dlp setups ("The page needs to be
+        # reloaded" is often fixed by another client or by not using cookies)
         if is_live:
-            logger.info(f"🔴 Live stream detected for {video_id}, using cookies method...")
-            cookie = self.get_cookies()
-            ydl_opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "cookiefile": cookie,
-                "format": "bestaudio/best",
-                "noplaylist": True,
-                "socket_timeout": 20,
-                "extractor_retries": 5,
-                "sleep_interval_requests": 1,
-                "extractor_args": {
-                    "youtube": {
-                        "player_client": ["mweb", "web", "tv", "android"],
-                    },
-                    "youtubepot-bgutilscript": {"server_home": "/root/bgutil-ytdlp-pot-provider/server"},
-                },
-            }
-
-            def _extract_url():
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    try:
-                        info = ydl.extract_info(self.base + video_id, download=False)
-                        if not info:
-                            return None
-
-                        direct = info.get("url")
-                        if direct:
-                            return direct
-
-                        for fmt in info.get("formats", []):
-                            if fmt.get("acodec") != "none" and fmt.get("url"):
-                                return fmt["url"]
-
-                        return info.get("manifest_url")
-                    except Exception as ex:
-                        logger.error(f"Live stream extraction failed: {ex}")
-                        return None
-
-            try:
-                stream_url = await asyncio.wait_for(asyncio.to_thread(_extract_url), timeout=35)
+            logger.info(f"🔴 Live stream detected for {video_id}, extracting stream URL...")
+            attempts = [
+                (True, ["mweb", "web", "tv", "android"]),
+                (False, ["tv", "android_vr", "web_safari"]),
+                (True, ["web_safari", "web_embedded"]),
+            ]
+            for use_cookies, clients in attempts:
+                stream_url = await self._live_extract(video_id, use_cookies, clients)
                 if stream_url:
                     logger.info(f"✅ Live stream URL extracted for {video_id}")
-                return stream_url
-            except asyncio.TimeoutError:
-                logger.error(f"Live stream URL extraction timed out for {video_id}")
-                return None
+                    return stream_url
+            logger.error(f"Live stream extraction failed for {video_id} (all methods)")
+            return None
 
         # ------------------------------------------------------------
         # ALWAYS ENTER API HANDLER
