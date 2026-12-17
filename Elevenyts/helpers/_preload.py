@@ -16,6 +16,7 @@
 
 import asyncio
 import logging
+import os
 from typing import Dict, Set
 
 logger = logging.getLogger("Elevenyts")
@@ -57,7 +58,9 @@ class PreloadManager:
             self._preloaded[chat_id] = set()
 
         # Skip if already preloaded
-        if media_id in self._preloaded[chat_id]:
+        if (media_id in self._preloaded[chat_id]
+                and getattr(media, "file_path", None)
+                and os.path.exists(media.file_path)):
             logger.debug(f"Track {media_id} already preloaded for chat {chat_id}")
             return
 
@@ -84,19 +87,30 @@ class PreloadManager:
 
             logger.debug(f"Starting preload for chat {chat_id}: {media.title}")
             
-            # Download the track
-            if not media.file_path:
+            if getattr(media, "is_live", False):
+                return   # live streams are resolved when they start
+
+            # Already downloaded and the file still exists
+            if media.file_path and os.path.exists(media.file_path):
+                self._preloaded.setdefault(chat_id, set()).add(media.id)
+                return
+
+            # Download the track (2 tries, so a random failure does not
+            # leave the next song un-prepared)
+            media.file_path = None
+            for attempt in range(2):
                 media.file_path = await yt.download(
                     media.id,
                     video=getattr(media, "video", False),
                 )
                 if media.file_path:
                     self._preloaded.setdefault(chat_id, set()).add(media.id)
-                logger.debug(f"Preload complete for chat {chat_id}: {media.title}")
+                    logger.info(f"⚡ Next song ready for chat {chat_id}: {media.title}")
+                    break
+                await asyncio.sleep(5)
             else:
-                logger.debug(f"Track already has file_path for chat {chat_id}: {media.title}")
-                self._preloaded.setdefault(chat_id, set()).add(media.id)
-                
+                logger.warning(f"Preload failed for chat {chat_id}: {media.title}")
+
         except asyncio.CancelledError:
             logger.debug(f"Preload cancelled for chat {chat_id}")
             raise
@@ -171,7 +185,7 @@ class PreloadManager:
                 # Preload next 'count' tracks
                 upcoming = all_tracks[1:min(1 + count, len(all_tracks))]
                 for media in upcoming:
-                    if not media.file_path:
+                    if not (media.file_path and os.path.exists(media.file_path)):
                         await self.preload_next(chat_id, media)
                         
         except Exception as e:
