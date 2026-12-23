@@ -62,6 +62,10 @@ class YouTube:
         # (to the fallback provider, or to cookies).
         self.api_max_attempts = 2
         self.api_retry_delay = 2  # seconds between retries
+        # Hedged downloads: if a provider has not finished after this many
+        # seconds, the NEXT provider is started in parallel (the first one
+        # that delivers a full file wins, the others are cancelled).
+        self.api_hedge_delay = 8
 
         # Why the last download failed (HTTP codes / "timeout" / "net" /
         # "bad"). Reset at the start of every API download and used to
@@ -817,37 +821,72 @@ class YouTube:
 
         download_type = "video" if video else "audio"
 
-        # PRIMARY
+        providers = []
         if self.api_url and self.api_key:
-            result = await self._try_provider(
-                self.api_url, self.api_key, link, video, file_path, video_id, download_type, "PRIMARY"
-            )
-            if result:
-                return result
-            logger.warning(f"⚠️ [PRIMARY FAILED] {video_id}, trying fallback API...")
-        else:
-            logger.info("Primary API_URL/API_KEY not configured, skipping to fallback API")
-
-        # FALLBACK
+            providers.append((self.api_url, self.api_key, "PRIMARY"))
         if self.fallback_api_url and self.fallback_api_key:
-            result = await self._try_provider(
-                self.fallback_api_url, self.fallback_api_key, link, video, file_path, video_id, download_type, "FALLBACK"
-            )
-            if result:
-                return result
-            logger.warning(f"⚠️ [FALLBACK FAILED] {video_id}")
-        else:
-            logger.debug("No fallback API configured")
-
-        # FALLBACK 2
+            providers.append((self.fallback_api_url, self.fallback_api_key, "FALLBACK"))
         if self.fallback2_api_url and self.fallback2_api_key:
-            result = await self._try_provider(
-                self.fallback2_api_url, self.fallback2_api_key, link, video, file_path, video_id, download_type, "FALLBACK2"
-            )
-            if result:
-                return result
-            logger.warning(f"⚠️ [FALLBACK2 FAILED] {video_id}")
+            providers.append((self.fallback2_api_url, self.fallback2_api_key, "FALLBACK2"))
+        if not providers:
+            logger.info("No download API configured")
+            return None
 
+        async def _run(url, key, label):
+            # every provider writes its own file, so two of them running at
+            # the same time never touch the same file
+            own = os.path.join(DOWNLOAD_DIR, f"{video_id}.{label}{file_ext}")
+            return await self._try_provider(
+                url, key, link, video, own, video_id, download_type, label
+            )
+
+        pending = {}
+        nxt = 0
+        winner = None
+        try:
+            while winner is None and (pending or nxt < len(providers)):
+                if nxt < len(providers) and not pending:
+                    u, k, lb = providers[nxt]
+                    pending[asyncio.ensure_future(_run(u, k, lb))] = lb
+                    nxt += 1
+                delay = self.api_hedge_delay if nxt < len(providers) else None
+                done, _ = await asyncio.wait(
+                    list(pending), timeout=delay, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not done:
+                    # still waiting -> start the next provider in parallel
+                    u, k, lb = providers[nxt]
+                    logger.info(
+                        f"⚡ [{list(pending.values())[0]}] slow for {video_id}, "
+                        f"also trying {lb} in parallel")
+                    pending[asyncio.ensure_future(_run(u, k, lb))] = lb
+                    nxt += 1
+                    continue
+                for t in done:
+                    lb = pending.pop(t)
+                    try:
+                        res = t.result()
+                    except Exception as e:
+                        logger.error(f"❌ [{lb}] failed for {video_id}: {type(e).__name__}: {e}")
+                        res = None
+                    if res and winner is None:
+                        winner = res
+                        logger.info(f"🏁 [{lb}] won for {video_id}")
+                    elif not res:
+                        logger.warning(f"⚠️ [{lb} FAILED] {video_id}")
+        finally:
+            for t in list(pending):
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        if winner:
+            try:
+                os.replace(winner, file_path)
+                return file_path
+            except Exception as e:
+                logger.error(f"Could not move downloaded file into place: {e}")
+                return winner
         return None
 
     async def download_via_cookies(self, video_id: str, video: bool = False) -> Optional[str]:
@@ -1357,9 +1396,14 @@ class YouTube:
     async def download(self, video_id: str, is_live: bool = False, video: bool = False) -> Optional[str]:
         """Download with ONE automatic retry if every method failed
         (APIs and YouTube fail randomly, a second try often works)."""
+        t0 = time.time()
         result = await self._download_once(video_id, is_live, video)
         if result or is_live:
             return result
+        if time.time() - t0 > 20:
+            # it already took long (slow provider) - another round would only
+            # make the user wait even more
+            return None
         await asyncio.sleep(3)
         logger.info(f"🔁 Retrying download once for {video_id}")
         return await self._download_once(video_id, False, video)
